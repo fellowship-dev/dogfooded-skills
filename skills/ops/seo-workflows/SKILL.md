@@ -1,9 +1,15 @@
 ---
 name: seo-workflows
-description: Use when coordinating a bounded SEO audit, contextual links, keyword selection, complete content improvements, or weekly/monthly evidence reports across site-owned workflows.
+description: Frozen October 2026 version, no longer updated here. Use when coordinating a bounded SEO audit, contextual links, keyword selection, complete content improvements, or weekly/monthly evidence reports across site-owned workflows.
+metadata:
+  status: deprecated
 ---
 
 # seo-workflows
+
+> **No longer maintained here.** Development continues in Fellowship's Unzip Marketing,
+> which is private. This version stays as it was on October 18, 2026 and still works
+> with [`seo-ops`](../seo-ops/), which is maintained here.
 
 Run five evidence-backed SEO stages using the existing seo-ops collector and project-scoped OpenSEO tools, with site context supplied by the owning project.
 

@@ -43,6 +43,7 @@ Use this control catalog after the deterministic audit. For each applicable row 
 ## 5. Multilingual and regional pages
 
 - [ ] Locale URLs are stable and crawlable without cookies, IP detection, or `Accept-Language` dependence.
+- [ ] An address without its language prefix (`/guides/x` beside `/de/guides/x`, and the root) is absent or permanently redirects (301/308) in one hop. A 302/307 leaves the language-less address indexable in place of the language page. `audit.py` reports `locale-unprefixed-temporary-redirect` and `locale-unprefixed-duplicate`.
 - [ ] `<html lang>` uses a valid language tag.
 - [ ] Every locale self-canonicalizes unless a documented exception applies.
 - [ ] Every hreflang cluster self-references and is reciprocal.

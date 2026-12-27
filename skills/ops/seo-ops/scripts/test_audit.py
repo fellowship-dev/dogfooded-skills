@@ -69,6 +69,108 @@ def page(canonical):
     </head><body><h1>Example</h1><img src="/logo.png" alt="Logo"></body></html>""".encode()
 
 
+def locale_page(origin, path, lang="de", langs=("de", "en"), default_unprefixed=False):
+    """A page of a site with one address per language; `path` starts with a slash or is empty for the home page."""
+    def address(code):
+        return f"{origin}{path or '/'}" if default_unprefixed and code == langs[0] else f"{origin}/{code}{path}"
+    links = "".join(f'<link rel="alternate" hreflang="{code}" href="{address(code)}">' for code in langs)
+    return f"""<!doctype html><html lang="{lang}"><head>
+    <title>Example</title><meta name="description" content="Example description">
+    <meta property="og:title" content="Example"><meta property="og:description" content="Example description">
+    <link rel="canonical" href="{address(lang)}">{links}
+    </head><body><h1>Example</h1></body></html>""".encode()
+
+
+def locale_site(extra):
+    site = Site().start()
+    site.server.responses.update({
+        "/de/guides/x": (200, {"Content-Type": "text/html"}, locale_page(site.origin, "/guides/x")),
+        "/robots.txt": (200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n"),
+        "/sitemap.xml": (200, {"Content-Type": "application/xml"}, b"<urlset xmlns='http://www.sitemaps.org/schemas/sitemap/0.9'></urlset>"),
+    })
+    site.server.responses.update(extra(site.origin))
+    return site
+
+
+def locale_codes(site, start="/de/guides/x"):
+    report = AUDIT.audit_site(SimpleNamespace(url=site.origin + start, compare_origin=[], max_pages=1, timeout=5))
+    return [item["code"] for item in report["findings"] if item["code"].startswith("locale-")], report
+
+
+class LocaleTwinTests(unittest.TestCase):
+    def test_temporary_redirect_from_the_address_without_a_language_is_high(self):
+        for status in (302, 303, 307):
+            site = locale_site(lambda origin: {"/guides/x": (status, {"Location": f"{origin}/de/guides/x"}, b"")})
+            try:
+                codes, report = locale_codes(site)
+                self.assertEqual(codes, ["locale-unprefixed-temporary-redirect"], status)
+                finding = next(item for item in report["findings"] if item["code"].startswith("locale-"))
+                self.assertEqual(finding["severity"], "High")
+                self.assertEqual(finding["url"], site.origin + "/guides/x")
+            finally:
+                site.close()
+
+    def test_permanent_redirect_or_absence_passes(self):
+        for answer in (lambda origin: {"/guides/x": (308, {"Location": f"{origin}/de/guides/x"}, b"")},
+                       lambda origin: {"/guides/x": (301, {"Location": "/de/guides/x"}, b"")},
+                       lambda origin: {}):
+            site = locale_site(answer)
+            try:
+                codes, report = locale_codes(site)
+                self.assertEqual(codes, [])
+                self.assertEqual([row["requested_url"] for row in report["locale_twins"]], [site.origin + "/guides/x"])
+            finally:
+                site.close()
+
+    def test_a_copy_served_without_the_language_is_high_unless_it_names_the_language_page(self):
+        site = locale_site(lambda origin: {"/guides/x": (200, {"Content-Type": "text/html"}, page(origin + "/guides/x"))})
+        try:
+            self.assertEqual(locale_codes(site)[0], ["locale-unprefixed-duplicate"])
+        finally:
+            site.close()
+        site = locale_site(lambda origin: {"/guides/x": (200, {"Content-Type": "text/html"}, page(origin + "/de/guides/x"))})
+        try:
+            self.assertEqual(locale_codes(site)[0], [])
+        finally:
+            site.close()
+
+    def test_the_home_page_is_checked_at_the_root(self):
+        site = locale_site(lambda origin: {
+            "/de": (200, {"Content-Type": "text/html"}, locale_page(origin, "")),
+            "/": (307, {"Location": f"{origin}/de"}, b""),
+        })
+        try:
+            codes, report = locale_codes(site, "/de")
+            self.assertEqual(codes, ["locale-unprefixed-temporary-redirect"])
+            self.assertEqual(report["locale_twins"][0]["requested_url"], site.origin + "/")
+        finally:
+            site.close()
+
+    def test_a_default_language_served_without_a_prefix_is_a_page_not_a_twin(self):
+        site = locale_site(lambda origin: {
+            "/en/guides/x": (200, {"Content-Type": "text/html"}, locale_page(origin, "/guides/x", lang="en", default_unprefixed=True)),
+            "/guides/x": (200, {"Content-Type": "text/html"}, locale_page(origin, "/guides/x", lang="de", default_unprefixed=True)),
+        })
+        try:
+            codes, report = locale_codes(site, "/en/guides/x")
+            self.assertEqual(codes, [])
+            self.assertEqual(report["locale_twins"], [])
+        finally:
+            site.close()
+
+    def test_a_two_letter_folder_without_hreflang_is_not_a_language(self):
+        site = locale_site(lambda origin: {
+            "/de/guides/x": (200, {"Content-Type": "text/html"}, page(origin + "/de/guides/x")),
+            "/guides/x": (307, {"Location": f"{origin}/de/guides/x"}, b""),
+        })
+        try:
+            codes, report = locale_codes(site)
+            self.assertEqual(codes, [])
+            self.assertEqual(report["locale_twins"], [])
+        finally:
+            site.close()
+
+
 class AuditTests(unittest.TestCase):
     def test_wildcard_directives_keep_stanza_and_comment_boundaries(self):
         self.assertTrue(AUDIT.blocks_wildcard_crawling("User-agent: *\nDisallow: / # intentional\n"))

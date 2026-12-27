@@ -24,6 +24,9 @@ from urllib.parse import urljoin, urlparse, urlunparse
 
 USER_AGENT = "seo-ops/0.1 (+https://github.com/fellowship-dev/dogfooded-skills)"
 MAX_BODY = 2_000_000
+LOCALE_SEGMENT = re.compile(r"^/([A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?)(/.*)?$")
+LOCALE_TWIN_CAP = 10
+TEMPORARY_REDIRECTS = {302, 303, 307}
 
 
 @dataclass
@@ -292,6 +295,39 @@ def audit_page(response: Response, parser: PageParser | None, findings: list[Fin
     return result
 
 
+def unprefixed_twin(final_url: str, parser: PageParser | None) -> str | None:
+    """The same address without its language segment, when the page's own hreflang set names that segment."""
+    parsed = urlparse(final_url)
+    match = LOCALE_SEGMENT.match(parsed.path)
+    if not match or parser is None:
+        return None
+    alternates = [item for item in link_values(parser, "alternate") if item.get("hreflang")]
+    if match.group(1).lower() not in {item["hreflang"].lower() for item in alternates}:
+        return None
+    twin = normalized(urlunparse(parsed._replace(path=match.group(2) or "/")))
+    # A site that serves its default language without a prefix lists that address in the cluster; it is a page, not a twin.
+    if any(normalized(urljoin(final_url, item.get("href", ""))) == twin for item in alternates):
+        return None
+    return twin
+
+
+def audit_locale_twin(twin: str, prefixed: str, response: Response, findings: list[Finding]) -> dict[str, object]:
+    """An address without its language must be gone or permanently redirected, or a search engine may index it instead."""
+    row: dict[str, object] = {"requested_url": twin, "prefixed_url": prefixed, "status": response.status or None, "final_url": response.final_url, "redirects": response.redirects, "state": "checked"}
+    temporary = [hop for hop in response.redirects if hop["status"] in TEMPORARY_REDIRECTS]
+    if response.status == 0:
+        row["state"] = "unverified"
+    elif temporary:
+        add(findings, "High", "locale-unprefixed-temporary-redirect", twin, "Address without its language prefix redirects temporarily, so it can be indexed in place of the language page", f"prefixed={prefixed}; redirects={json.dumps(response.redirects)}")
+    elif response.status == 200 and not response.redirects:
+        parser = parse_html(response)
+        canonicals = link_values(parser, "canonical") if parser else []
+        targets = {normalized(urljoin(twin, item.get("href", ""))) for item in canonicals if item.get("href")}
+        if not targets or twin in targets:
+            add(findings, "High", "locale-unprefixed-duplicate", twin, "Address without its language prefix serves a page of its own beside the language page", f"prefixed={prefixed}; canonical={sorted(targets)}")
+    return row
+
+
 def discover_sitemaps(origin: str, robots: Response) -> list[str]:
     result: list[str] = []
     if robots.status == 200:
@@ -332,6 +368,7 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
     queued = set(queue)
     edges: list[dict[str, object]] = []
     observations: dict[str, dict[str, object]] = {}
+    locale_twins: dict[str, str] = {}
     deadline = time.monotonic() + getattr(args, "deadline", 300.0)
 
     def bounded_fetch(url: str) -> Response:
@@ -345,6 +382,9 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
         response = bounded_fetch(target)
         parser = parse_html(response)
         internal = audit_page(response, parser, findings)
+        twin = unprefixed_twin(response.final_url, parser) if response.status == 200 else None
+        if twin and len(locale_twins) < LOCALE_TWIN_CAP:
+            locale_twins.setdefault(twin, response.final_url)
         canonical_links = link_values(parser, "canonical") if parser else []
         canonical = urljoin(response.final_url, canonical_links[0]["href"]) if len(canonical_links) == 1 and canonical_links[0].get("href") else None
         first_status = response.redirects[0]["status"] if response.redirects else response.status
@@ -381,6 +421,8 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
             if candidate not in queued and len(queued) < args.max_pages * 5:
                 queued.add(candidate)
                 queue.append(candidate)
+
+    locale_twin_results = [audit_locale_twin(twin, prefixed, bounded_fetch(twin), findings) for twin, prefixed in locale_twins.items()]
 
     robots_url = urljoin(origin, "/robots.txt")
     robots = bounded_fetch(robots_url)
@@ -450,6 +492,7 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
         "robots": {"url": robots_url, "status": robots.status},
         "sitemaps": sitemap_results,
         "compare_origins": compare_results,
+        "locale_twins": locale_twin_results,
         "findings": [asdict(item) for item in findings],
         "counts": {severity: sum(1 for item in findings if item.severity == severity) for severity in severity_order},
         "limitations": [

@@ -295,36 +295,60 @@ def audit_page(response: Response, parser: PageParser | None, findings: list[Fin
     return result
 
 
-def unprefixed_twin(final_url: str, parser: PageParser | None) -> str | None:
-    """The same address without its language segment, when the page's own hreflang set names that segment."""
-    parsed = urlparse(final_url)
+LINK_ALTERNATE = re.compile(r"<([^>]*)>([^,<]*)")
+
+
+def header_alternates(response: Response, base: str) -> set[str]:
+    """Addresses an HTTP Link header declares as language alternates."""
+    found: set[str] = set()
+    for href, params in LINK_ALTERNATE.findall(response.headers.get("link", "")):
+        if re.search(r"rel\s*=\s*\"?[^\";]*\balternate\b", params, re.I) and re.search(r"hreflang\s*=", params, re.I):
+            found.add(normalized(urljoin(base, href)))
+    return found
+
+
+def unprefixed_twin(response: Response, parser: PageParser | None) -> str | None:
+    """The same address without its language segment, for a page whose first path segment is its language.
+
+    The segment counts as a language when it agrees with `<html lang>`, so `/id/42` on an English site is left alone.
+    An address the page itself declares as an alternate (an unprefixed default language, or `x-default`) is a page, not a twin.
+    """
+    parsed = urlparse(response.final_url)
     match = LOCALE_SEGMENT.match(parsed.path)
-    if not match or parser is None:
+    if not match or parser is None or not parser.lang:
         return None
-    alternates = [item for item in link_values(parser, "alternate") if item.get("hreflang")]
-    if match.group(1).lower() not in {item["hreflang"].lower() for item in alternates}:
+    if match.group(1).lower().split("-")[0] != parser.lang.lower().split("-")[0]:
         return None
     twin = normalized(urlunparse(parsed._replace(path=match.group(2) or "/")))
-    # A site that serves its default language without a prefix lists that address in the cluster; it is a page, not a twin.
-    if any(normalized(urljoin(final_url, item.get("href", ""))) == twin for item in alternates):
+    declared = {normalized(urljoin(response.final_url, item.get("href", ""))) for item in link_values(parser, "alternate") if item.get("hreflang")}
+    if twin in declared | header_alternates(response, response.final_url):
         return None
     return twin
 
 
-def audit_locale_twin(twin: str, prefixed: str, response: Response, findings: list[Finding]) -> dict[str, object]:
-    """An address without its language must be gone or permanently redirected, or a search engine may index it instead."""
-    row: dict[str, object] = {"requested_url": twin, "prefixed_url": prefixed, "status": response.status or None, "final_url": response.final_url, "redirects": response.redirects, "state": "checked"}
-    temporary = [hop for hop in response.redirects if hop["status"] in TEMPORARY_REDIRECTS]
+def audit_locale_twin(twin: str, prefixed: dict[str, str], response: Response, findings: list[Finding]) -> dict[str, object]:
+    """An address without its language must be gone or permanently redirected, or a search engine may index it instead.
+
+    Only two shapes are reported, both tied to the language page so an unrelated page at the shorter address passes:
+    a chain with a temporary hop that ends on the same path under a language segment, and a 200 with the language
+    page's own title and no canonical pointing elsewhere.
+    """
+    row: dict[str, object] = {"requested_url": twin, "prefixed_url": prefixed["url"], "status": response.status or None, "final_url": response.final_url, "redirects": response.redirects, "state": "checked"}
     if response.status == 0:
         row["state"] = "unverified"
-    elif temporary:
-        add(findings, "High", "locale-unprefixed-temporary-redirect", twin, "Address without its language prefix redirects temporarily, so it can be indexed in place of the language page", f"prefixed={prefixed}; redirects={json.dumps(response.redirects)}")
+        return row
+    temporary = [hop for hop in response.redirects if hop["status"] in TEMPORARY_REDIRECTS]
+    landed = LOCALE_SEGMENT.match(urlparse(response.final_url).path)
+    twin_path = urlparse(twin).path
+    if temporary and landed and (landed.group(2) or "/") == twin_path and urlparse(response.final_url).netloc == urlparse(twin).netloc:
+        add(findings, "High", "locale-unprefixed-temporary-redirect", twin, "Address without its language prefix redirects temporarily to a language page, so it can be indexed in place of that page", f"prefixed={prefixed['url']}; redirects={json.dumps(response.redirects)}")
     elif response.status == 200 and not response.redirects:
         parser = parse_html(response)
         canonicals = link_values(parser, "canonical") if parser else []
         targets = {normalized(urljoin(twin, item.get("href", ""))) for item in canonicals if item.get("href")}
-        if not targets or twin in targets:
-            add(findings, "High", "locale-unprefixed-duplicate", twin, "Address without its language prefix serves a page of its own beside the language page", f"prefixed={prefixed}; canonical={sorted(targets)}")
+        same_page = bool(parser and parser.title.strip() and parser.title.strip() == prefixed["title"])
+        if same_page and (not targets or twin in targets):
+            add(findings, "High", "locale-unprefixed-duplicate", twin, "Address without its language prefix serves the language page again under its own address", f"prefixed={prefixed['url']}; canonical={sorted(targets)}")
     return row
 
 
@@ -368,7 +392,8 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
     queued = set(queue)
     edges: list[dict[str, object]] = []
     observations: dict[str, dict[str, object]] = {}
-    locale_twins: dict[str, str] = {}
+    locale_twins: dict[str, dict[str, str]] = {}
+    locale_twins_skipped = 0
     deadline = time.monotonic() + getattr(args, "deadline", 300.0)
 
     def bounded_fetch(url: str) -> Response:
@@ -382,9 +407,12 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
         response = bounded_fetch(target)
         parser = parse_html(response)
         internal = audit_page(response, parser, findings)
-        twin = unprefixed_twin(response.final_url, parser) if response.status == 200 else None
-        if twin and len(locale_twins) < LOCALE_TWIN_CAP:
-            locale_twins.setdefault(twin, response.final_url)
+        twin = unprefixed_twin(response, parser) if response.status == 200 else None
+        if twin and twin not in locale_twins:
+            if len(locale_twins) < LOCALE_TWIN_CAP:
+                locale_twins[twin] = {"url": response.final_url, "title": parser.title.strip() if parser else ""}
+            else:
+                locale_twins_skipped += 1
         canonical_links = link_values(parser, "canonical") if parser else []
         canonical = urljoin(response.final_url, canonical_links[0]["href"]) if len(canonical_links) == 1 and canonical_links[0].get("href") else None
         first_status = response.redirects[0]["status"] if response.redirects else response.status
@@ -421,8 +449,6 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
             if candidate not in queued and len(queued) < args.max_pages * 5:
                 queued.add(candidate)
                 queue.append(candidate)
-
-    locale_twin_results = [audit_locale_twin(twin, prefixed, bounded_fetch(twin), findings) for twin, prefixed in locale_twins.items()]
 
     robots_url = urljoin(origin, "/robots.txt")
     robots = bounded_fetch(robots_url)
@@ -462,6 +488,9 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
         elif response.redirects and len(response.redirects) > 1:
             add(findings, "Medium", "alternate-host-chain", compare_url, "Alternate-origin redirect takes more than one hop", json.dumps(response.redirects))
 
+    # Last, so a slow twin cannot take the deadline from robots, sitemaps and host comparison.
+    locale_twin_results = [audit_locale_twin(twin, prefixed, bounded_fetch(twin), findings) for twin, prefixed in locale_twins.items()]
+
     for edge in edges:
         in_scope = edge.pop("_in_scope")
         destination = edge["destination_url"]
@@ -488,7 +517,7 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
         "root": root,
         "pages_sampled": pages,
         "link_edges": edges,
-        "coverage": {"page_cap": args.max_pages, "deadline_seconds": getattr(args, "deadline", 300.0), "deadline_reached": time.monotonic() >= deadline, "unchecked_edges": sum(edge["check"]["state"] == "unverified" for edge in edges), "unvisited_urls": list(queue)},
+        "coverage": {"page_cap": args.max_pages, "deadline_seconds": getattr(args, "deadline", 300.0), "deadline_reached": time.monotonic() >= deadline, "unchecked_edges": sum(edge["check"]["state"] == "unverified" for edge in edges), "unvisited_urls": list(queue), "locale_twin_cap": LOCALE_TWIN_CAP, "locale_twins_skipped": locale_twins_skipped, "locale_twins_unverified": sum(row["state"] == "unverified" for row in locale_twin_results)},
         "robots": {"url": robots_url, "status": robots.status},
         "sitemaps": sitemap_results,
         "compare_origins": compare_results,

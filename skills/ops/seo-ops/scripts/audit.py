@@ -298,13 +298,24 @@ def audit_page(response: Response, parser: PageParser | None, findings: list[Fin
 LINK_ALTERNATE = re.compile(r"<([^>]*)>([^,<]*)")
 
 
-def header_alternates(response: Response, base: str) -> set[str]:
-    """Addresses an HTTP Link header declares as language alternates."""
-    found: set[str] = set()
+def header_alternates(response: Response, base: str) -> dict[str, str]:
+    """Language alternates an HTTP Link header declares, by hreflang value."""
+    found: dict[str, str] = {}
     for href, params in LINK_ALTERNATE.findall(response.headers.get("link", "")):
-        if re.search(r"rel\s*=\s*\"?[^\";]*\balternate\b", params, re.I) and re.search(r"hreflang\s*=", params, re.I):
-            found.add(normalized(urljoin(base, href)))
+        lang = re.search(r"hreflang\s*=\s*\"?([A-Za-z-]+)", params, re.I)
+        if lang and re.search(r"rel\s*=\s*\"?[^\";]*\balternate\b", params, re.I):
+            found[lang.group(1).lower()] = normalized(urljoin(base, href))
     return found
+
+
+def html_alternates(parser: PageParser, base: str) -> dict[str, str]:
+    return {item["hreflang"].lower(): normalized(urljoin(base, item.get("href", ""))) for item in link_values(parser, "alternate") if item.get("hreflang")}
+
+
+def hreflang_conflicts(response: Response, parser: PageParser) -> dict[str, dict[str, str]]:
+    """Hreflang values the HTML and the Link header send to different addresses."""
+    in_html, in_header = html_alternates(parser, response.final_url), header_alternates(response, response.final_url)
+    return {lang: {"html": in_html[lang], "header": in_header[lang]} for lang in sorted(in_html.keys() & in_header.keys()) if in_html[lang] != in_header[lang]}
 
 
 def unprefixed_twin(response: Response, parser: PageParser | None) -> str | None:
@@ -320,8 +331,10 @@ def unprefixed_twin(response: Response, parser: PageParser | None) -> str | None
     if match.group(1).lower().split("-")[0] != parser.lang.lower().split("-")[0]:
         return None
     twin = normalized(urlunparse(parsed._replace(path=match.group(2) or "/")))
-    declared = {normalized(urljoin(response.final_url, item.get("href", ""))) for item in link_values(parser, "alternate") if item.get("hreflang")}
-    if twin in declared | header_alternates(response, response.final_url):
+    # Where the header contradicts the HTML for a value, the HTML is the authored statement and the header does not excuse the twin.
+    conflicts = hreflang_conflicts(response, parser)
+    declared = set(html_alternates(parser, response.final_url).values()) | {url for lang, url in header_alternates(response, response.final_url).items() if lang not in conflicts}
+    if twin in declared:
         return None
     return twin
 
@@ -407,6 +420,9 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
         response = bounded_fetch(target)
         parser = parse_html(response)
         internal = audit_page(response, parser, findings)
+        conflicts = hreflang_conflicts(response, parser) if parser and response.status == 200 else {}
+        if conflicts:
+            add(findings, "High", "hreflang-header-conflict", response.final_url, "HTML and the HTTP Link header send the same hreflang value to different addresses", json.dumps(conflicts))
         twin = unprefixed_twin(response, parser) if response.status == 200 else None
         if twin and twin not in locale_twins:
             if len(locale_twins) < LOCALE_TWIN_CAP:

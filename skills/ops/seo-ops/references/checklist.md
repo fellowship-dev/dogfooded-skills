@@ -50,7 +50,7 @@ Use this control catalog after the deterministic audit. For each applicable row 
 - [ ] Language codes use ISO 639-1; optional regions use ISO 3166-1 Alpha 2.
 - [ ] `x-default` points to the intended fallback.
 - [ ] Hreflang targets return 200, are indexable, and match their canonical URLs.
-- [ ] HTML, HTTP-header, and sitemap hreflang methods do not conflict.
+- [ ] HTML, HTTP-header, and sitemap hreflang methods do not conflict. `audit.py` reports `hreflang-header-conflict` when HTML and the `Link` header disagree on a value (next-intl's default header names the language-less address as `x-default`).
 - [ ] Representative header, main content, form, validation, and footer copy is visibly translated.
 - [ ] Internal links remain in the intended locale and canonical origin.
 

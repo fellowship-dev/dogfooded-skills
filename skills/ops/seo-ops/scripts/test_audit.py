@@ -203,6 +203,26 @@ class LocaleTwinTests(unittest.TestCase):
             self.assertEqual(report["locale_twins"], [])
             self.assertNotIn("/guides/x", report["_requests"])
 
+    def test_a_header_that_contradicts_the_html_is_high_and_does_not_excuse_the_twin(self):
+        # next-intl's default: the HTML names /de as x-default while the Link header names the language-less address.
+        def answer(origin):
+            link = f'<{origin}/de/guides/x>; rel="alternate"; hreflang="de", <{origin}/guides/x>; rel="alternate"; hreflang="x-default"'
+            return {"/de/guides/x": (200, {**HTML, "Link": link}, locale_page(origin, "/guides/x", x_default=origin + "/de/guides/x")),
+                    "/guides/x": (307, {"Location": "/de/guides/x"}, b"")}
+        report = locale_run(answer)
+        self.assertEqual(report["_locale"], TEMPORARY)
+        conflict = [item for item in report["findings"] if item["code"] == "hreflang-header-conflict"]
+        self.assertEqual([(item["severity"], item["url"]) for item in conflict], [("High", report["_origin"] + "/de/guides/x")])
+        self.assertIn('"x-default"', conflict[0]["evidence"])
+
+    def test_a_header_that_agrees_with_the_html_is_no_conflict(self):
+        def answer(origin):
+            link = f'<{origin}/de/guides/x>; rel="alternate"; hreflang="de", <{origin}/en/guides/x>; rel="alternate"; hreflang="en"'
+            return {"/de/guides/x": (200, {**HTML, "Link": link}, locale_page(origin, "/guides/x")), "/guides/x": (308, {"Location": "/de/guides/x"}, b"")}
+        report = locale_run(answer)
+        self.assertNotIn("hreflang-header-conflict", [item["code"] for item in report["findings"]])
+        self.assert_checked_clean(report)
+
     def test_a_first_folder_that_is_not_the_page_language_is_left_alone(self):
         report = locale_run(lambda origin: {
             "/id/guides/x": (200, HTML, titled("Record", origin + "/id/guides/x", lang="en")),

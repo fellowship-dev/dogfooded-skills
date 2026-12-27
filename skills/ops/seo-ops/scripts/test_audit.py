@@ -333,8 +333,32 @@ class LocaleTwinTests(unittest.TestCase):
             return pages
         report = locale_run(many, start="/de", max_pages=13)
         self.assertEqual(len(report["locale_twins"]), 10)
+        self.assertEqual(report["coverage"]["locale_twin_cap"], 10)
         self.assertEqual(report["coverage"]["locale_twins_skipped"], 3)
         self.assertIn("3 beyond the cap of 10", AUDIT.markdown(report))
+
+    def test_a_cap_of_twelve_checks_twelve(self):
+        def many(origin):
+            links = "".join(f'<a href="/de/p{n}">p{n}</a>' for n in range(12))
+            pages = {f"/de/p{n}": (200, HTML, titled(f"P{n}", f"{origin}/de/p{n}")) for n in range(12)}
+            pages["/de"] = (200, HTML, titled("Home", origin + "/de").replace(b"<h1>x</h1>", links.encode()))
+            return pages
+        report = locale_run(many, start="/de", max_pages=13, locale_twin_cap=12)
+        self.assertEqual(len(report["locale_twins"]), 12)
+        self.assertEqual(report["coverage"]["locale_twin_cap"], 12)
+        self.assertEqual(report["coverage"]["locale_twins_skipped"], 1)
+
+    def test_a_cap_of_zero_makes_no_extra_request(self):
+        report = locale_run(lambda origin: {"/guides/x": (308, {"Location": "/de/guides/x"}, b"")}, locale_twin_cap=0)
+        self.assertEqual(report["locale_twins"], [])
+        self.assertEqual(report["coverage"]["locale_twin_cap"], 0)
+        self.assertGreater(report["coverage"]["locale_twins_skipped"], 0)
+        self.assertNotIn("/guides/x", report["_requests"])
+
+    def test_locale_twin_cap_parses_from_the_command_line(self):
+        parsed = AUDIT.parser().parse_args(["https://example.com", "--locale-twin-cap", "12"])
+        self.assertEqual(parsed.locale_twin_cap, 12)
+        self.assertEqual(AUDIT.parser().parse_args(["https://example.com"]).locale_twin_cap, 10)
 
     def test_a_slow_twin_is_unverified_and_takes_nothing_from_robots_and_sitemap(self):
         site = locale_site(lambda origin: {"/guides/x": (307, {"Location": "/de/guides/x"}, b"")})

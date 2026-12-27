@@ -498,6 +498,7 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
     locale_twins: dict[str, dict[str, object]] = {}
     locale_twins_skipped = 0
     deadline = time.monotonic() + getattr(args, "deadline", 300.0)
+    locale_twin_cap = getattr(args, "locale_twin_cap", LOCALE_TWIN_CAP)
 
     def bounded_fetch(url: str) -> Response:
         remaining = deadline - time.monotonic()
@@ -518,7 +519,7 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
         if conflicts:
             add(findings, "High", "hreflang-header-conflict", response.final_url, "HTML and the HTTP Link header send the same hreflang value to different addresses", json.dumps(conflicts))
         if candidate and candidate[0] not in locale_twins:
-            if len(locale_twins) < LOCALE_TWIN_CAP:
+            if len(locale_twins) < locale_twin_cap:
                 locale_twins[candidate[0]] = candidate[1]
             else:
                 locale_twins_skipped += 1
@@ -631,7 +632,7 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
         "root": root,
         "pages_sampled": pages,
         "link_edges": edges,
-        "coverage": {"page_cap": args.max_pages, "deadline_seconds": getattr(args, "deadline", 300.0), "deadline_reached": time.monotonic() >= deadline, "unchecked_edges": sum(edge["check"]["state"] == "unverified" for edge in edges), "unvisited_urls": list(queue), "locale_twin_cap": LOCALE_TWIN_CAP, "locale_twins_skipped": locale_twins_skipped, "locale_twins_unverified": sum(row["state"] == "unverified" for row in locale_twin_results)},
+        "coverage": {"page_cap": args.max_pages, "deadline_seconds": getattr(args, "deadline", 300.0), "deadline_reached": time.monotonic() >= deadline, "unchecked_edges": sum(edge["check"]["state"] == "unverified" for edge in edges), "unvisited_urls": list(queue), "locale_twin_cap": locale_twin_cap, "locale_twins_skipped": locale_twins_skipped, "locale_twins_unverified": sum(row["state"] == "unverified" for row in locale_twin_results)},
         "robots": {"url": robots_url, "status": robots.status},
         "sitemaps": sitemap_results,
         "compare_origins": compare_results,
@@ -689,6 +690,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--legacy-url", action="append", default=[], help="explicit legacy destination URL to verify; repeatable, does not authorize crawling its origin")
     result.add_argument("--deadline", type=float, default=300.0, help="total collection deadline seconds (default: 300)")
     result.add_argument("--max-pages", type=int, default=10, help="bounded same-origin page sample (default: 10)")
+    result.add_argument("--locale-twin-cap", type=int, default=LOCALE_TWIN_CAP, help="maximum language-less twin addresses to request (default: 10; 0 switches the check off)")
     result.add_argument("--timeout", type=float, default=15.0, help="per-request timeout seconds")
     result.add_argument("--format", choices=["markdown", "json"], default="markdown")
     result.add_argument("--output", help="write output to this path instead of stdout")
@@ -699,6 +701,9 @@ def main() -> int:
     args = parser().parse_args()
     if args.max_pages < 1 or args.max_pages > 500:
         print("--max-pages must be between 1 and 500", file=sys.stderr)
+        return 2
+    if args.locale_twin_cap < 0:
+        print("--locale-twin-cap must be a non-negative integer", file=sys.stderr)
         return 2
     if args.deadline <= 0 or args.timeout <= 0:
         print("--deadline and --timeout must be positive", file=sys.stderr)

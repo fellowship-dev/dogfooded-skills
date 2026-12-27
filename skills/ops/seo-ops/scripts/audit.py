@@ -295,17 +295,25 @@ def audit_page(response: Response, parser: PageParser | None, findings: list[Fin
     return result
 
 
-def loose(url: str) -> str:
-    """A comparison key that ignores a trailing slash and path case, which sites commonly redirect between."""
-    parsed = urlparse(normalized(url))
-    return urlunparse(parsed._replace(path=(parsed.path.rstrip("/") or "/").lower()))
+def loose(url: str, fold_case: bool = False) -> str:
+    """A comparison key that ignores a trailing slash. Never parsed again, so an IPv6 host cannot break it.
+
+    `fold_case` also ignores path case: used where a difference would raise a finding, not where sameness would.
+    """
+    parsed = urlparse(url)
+    path = parsed.path.rstrip("/") or "/"
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path.lower() if fold_case else path}?{parsed.query}"
 
 
 def link_entries(value: str) -> list[tuple[str, dict[str, str]]]:
     """Split an RFC 8288 Link field value into (target, parameters), honouring quotes and angle brackets."""
     entries: list[str] = []
-    current, quoted, angled = "", False, False
+    current, quoted, angled, escaped = "", False, False, False
     for char in value:
+        if escaped or (char == "\\" and quoted):
+            escaped = not escaped
+            current += char
+            continue
         if char == '"' and not angled:
             quoted = not quoted
         elif char == "<" and not quoted:
@@ -323,7 +331,7 @@ def link_entries(value: str) -> list[tuple[str, dict[str, str]]]:
         match = re.match(r"\s*<([^>]*)>(.*)$", entry, re.S)
         if not match:
             continue
-        params = {key.lower(): (quoted_value or bare).strip() for key, quoted_value, bare in re.findall(r';\s*([A-Za-z*-]+)\s*=\s*(?:"([^"]*)"|([^;]*))', match.group(2))}
+        params = {key.lower(): (quoted_value or bare).strip() for key, quoted_value, bare in re.findall(r';\s*([A-Za-z*-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;]*))', match.group(2))}
         parsed.append((match.group(1).strip(), params))
     return parsed
 
@@ -341,10 +349,11 @@ def header_alternates(response: Response, base: str) -> dict[str, str]:
         if not lang or "anchor" in params or "alternate" not in params.get("rel", "").lower().split():
             continue
         try:
-            target = normalized(urljoin(base, href))
+            target = urljoin(base, href)
+            urlparse(target).port
         except ValueError:
             continue
-        if lang in found and loose(found[lang]) != loose(target):
+        if lang in found and loose(found[lang], True) != loose(target, True):
             unclear.add(lang)
         found.setdefault(lang, target)
     return {lang: url for lang, url in found.items() if lang not in unclear}
@@ -355,16 +364,23 @@ def html_alternates(parser: PageParser, base: str) -> dict[str, str]:
     for item in link_values(parser, "alternate"):
         if item.get("hreflang"):
             try:
-                found.setdefault(item["hreflang"].lower(), normalized(urljoin(base, item.get("href", ""))))
+                target = urljoin(base, item.get("href", ""))
+                urlparse(target).port
             except ValueError:
                 continue
+            found.setdefault(item["hreflang"].lower(), target)
     return found
 
 
 def hreflang_conflicts(response: Response, parser: PageParser) -> dict[str, dict[str, str]]:
-    """Hreflang values the HTML and the Link header send to different addresses."""
+    """Hreflang values the HTML and the Link header send to different addresses.
+
+    Not judged on a page with `<base>`: its relative links resolve against an address this parser does not track.
+    """
+    if b"<base" in response.body.lower():
+        return {}
     in_html, in_header = html_alternates(parser, response.final_url), header_alternates(response, response.final_url)
-    return {lang: {"html": in_html[lang], "header": in_header[lang]} for lang in sorted(in_html.keys() & in_header.keys()) if loose(in_html[lang]) != loose(in_header[lang])}
+    return {lang: {"html": in_html[lang], "header": in_header[lang]} for lang in sorted(in_html.keys() & in_header.keys()) if loose(in_html[lang], True) != loose(in_header[lang], True)}
 
 
 def unprefixed_twin(response: Response, parser: PageParser | None) -> tuple[str, dict[str, object]] | None:
@@ -381,7 +397,9 @@ def unprefixed_twin(response: Response, parser: PageParser | None) -> tuple[str,
         return None
     if match.group(1).lower().split("-")[0] != parser.lang.lower().split("-")[0]:
         return None
-    twin = normalized(urlunparse(parsed._replace(path=match.group(2) or "/")))
+    # Probe the form without a trailing slash: a site that adds the slash redirects there, and the chain shows every hop.
+    rest = match.group(2) or "/"
+    twin = normalized(urlunparse(parsed._replace(path=rest.rstrip("/") or "/")))
     conflicts = hreflang_conflicts(response, parser)
     in_html = html_alternates(parser, response.final_url)
     in_header = header_alternates(response, response.final_url)
@@ -391,6 +409,7 @@ def unprefixed_twin(response: Response, parser: PageParser | None) -> tuple[str,
     return twin, {
         "url": response.final_url, "title": parser.title.strip(), "h1": list(parser.h1), "description": meta(parser, "description"),
         "cluster": sorted(declared | {loose(response.final_url)}), "has_cluster": bool(in_html or in_header),
+        "slashed": normalized(urlunparse(parsed._replace(path=rest))) if len(rest) > 1 and rest.endswith("/") else None,
     }
 
 
@@ -399,8 +418,8 @@ def audit_locale_twin(twin: str, prefixed: dict[str, object], response: Response
 
     Two shapes are reported, each tied to the sampled language page so that an unrelated page or redirect at the
     shorter address passes. A redirect: the chain has a temporary hop and ends, with 200, on the language page or one
-    of its declared alternates. A copy: a direct 200 with the language page's title, headings and description and no
-    canonical pointing elsewhere. Anything else is recorded in the row and not judged.
+    of its declared alternates. A likely copy (Medium): a direct 200 with the language page's title, headings and
+    description, indexable, and no canonical pointing elsewhere. Anything else is recorded in the row and not judged.
     """
     row: dict[str, object] = {"requested_url": twin, "prefixed_url": prefixed["url"], "status": response.status or None, "final_url": response.final_url, "redirects": response.redirects, "state": "checked"}
     if response.status == 0:
@@ -414,14 +433,18 @@ def audit_locale_twin(twin: str, prefixed: dict[str, object], response: Response
     elif response.status == 200 and not response.redirects:
         parser = parse_html(response)
         if parser and parser.title.strip() and (parser.title.strip(), list(parser.h1), meta(parser, "description")) == (prefixed["title"], prefixed["h1"], prefixed["description"]):
+            hrefs = [item.get("href", "") for item in link_values(parser, "canonical")]
+            hrefs += [href for href, params in link_entries(response.headers.get("link", "")) if "canonical" in params.get("rel", "").lower().split()]
             targets = set()
-            for item in link_values(parser, "canonical"):
+            for href in hrefs:
                 try:
-                    targets.add(loose(urljoin(twin, item.get("href", ""))))
+                    targets.add(loose(urljoin(twin, href)))
                 except ValueError:
                     continue
-            if not targets or loose(twin) in targets:
-                add(findings, "High", "locale-unprefixed-duplicate", twin, "Address without its language prefix serves the language page again under its own address", f"prefixed={prefixed['url']}; canonical={sorted(targets)}")
+            robots = f"{meta(parser, 'robots')} {response.headers.get('x-robots-tag', '')}".lower()
+            if (not targets or targets == {loose(twin)}) and "noindex" not in robots:
+                # Medium: matching title, H1 and description make a copy likely, and only a reader can confirm it.
+                add(findings, "Medium", "locale-unprefixed-duplicate", twin, "Address without its language prefix appears to serve the language page again under its own address", f"prefixed={prefixed['url']}; canonical={sorted(targets)}")
     return row
 
 
@@ -480,10 +503,13 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
         response = bounded_fetch(target)
         parser = parse_html(response)
         internal = audit_page(response, parser, findings)
-        conflicts = hreflang_conflicts(response, parser) if parser and response.status == 200 else {}
+        try:
+            conflicts = hreflang_conflicts(response, parser) if parser and response.status == 200 else {}
+            candidate = unprefixed_twin(response, parser) if response.status == 200 else None
+        except ValueError:  # an address this script cannot parse is not evidence of anything
+            conflicts, candidate = {}, None
         if conflicts:
             add(findings, "High", "hreflang-header-conflict", response.final_url, "HTML and the HTTP Link header send the same hreflang value to different addresses", json.dumps(conflicts))
-        candidate = unprefixed_twin(response, parser) if response.status == 200 else None
         if candidate and candidate[0] not in locale_twins:
             if len(locale_twins) < LOCALE_TWIN_CAP:
                 locale_twins[candidate[0]] = candidate[1]
@@ -565,7 +591,12 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
             add(findings, "Medium", "alternate-host-chain", compare_url, "Alternate-origin redirect takes more than one hop", json.dumps(response.redirects))
 
     # Last, so a slow twin cannot take the deadline from robots, sitemaps and host comparison.
-    locale_twin_results = [audit_locale_twin(twin, prefixed, bounded_fetch(twin), findings) for twin, prefixed in locale_twins.items()]
+    locale_twin_results: list[dict[str, object]] = []
+    for twin, prefixed in locale_twins.items():
+        response = bounded_fetch(twin)
+        if response.status in {404, 410} and prefixed["slashed"]:
+            twin, response = prefixed["slashed"], bounded_fetch(prefixed["slashed"])
+        locale_twin_results.append(audit_locale_twin(twin, prefixed, response, findings))
 
     for edge in edges:
         in_scope = edge.pop("_in_scope")

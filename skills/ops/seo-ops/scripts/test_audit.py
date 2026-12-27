@@ -116,7 +116,7 @@ def locale_run(extra, start="/de/guides/x", **options):
 
 
 TEMPORARY = [("High", "locale-unprefixed-temporary-redirect", "/guides/x")]
-DUPLICATE = [("High", "locale-unprefixed-duplicate", "/guides/x")]
+DUPLICATE = [("Medium", "locale-unprefixed-duplicate", "/guides/x")]
 
 
 class LocaleTwinTests(unittest.TestCase):
@@ -153,7 +153,7 @@ class LocaleTwinTests(unittest.TestCase):
             self.assert_checked_clean(report)
             self.assertIn("/guides/x", report["_requests"])
 
-    def test_the_language_page_served_again_without_its_language_is_high(self):
+    def test_the_language_page_served_again_without_its_language_is_medium(self):
         def copy(origin, canonical):
             own = locale_page(origin, "/guides/x")
             start, end = own.index(b'<link rel="canonical"'), own.index(b'<link rel="alternate"')
@@ -161,6 +161,8 @@ class LocaleTwinTests(unittest.TestCase):
         self.assertEqual(locale_run(lambda origin: {"/guides/x": (200, HTML, copy(origin, f'<link rel="canonical" href="{origin}/guides/x">'))})["_locale"], DUPLICATE)
         self.assertEqual(locale_run(lambda origin: {"/guides/x": (200, HTML, copy(origin, ""))})["_locale"], DUPLICATE)
         self.assert_checked_clean(locale_run(lambda origin: {"/guides/x": (200, HTML, copy(origin, f'<link rel="canonical" href="{origin}/de/guides/x">'))}))
+        self.assert_checked_clean(locale_run(lambda origin: {"/guides/x": (200, {**HTML, "Link": f'<{origin}/de/guides/x>; rel="canonical"'}, copy(origin, ""))}))
+        self.assert_checked_clean(locale_run(lambda origin: {"/guides/x": (200, {**HTML, "X-Robots-Tag": "noindex"}, copy(origin, ""))}))
 
     def test_a_shared_title_alone_is_not_a_copy(self):
         self.assert_checked_clean(locale_run(lambda origin: {"/guides/x": (200, HTML, titled("Guide", origin + "/guides/x"))}))
@@ -207,6 +209,17 @@ class LocaleTwinTests(unittest.TestCase):
         self.assert_checked_clean(locale_run(lambda origin: {"/guides/x": (307, {"Location": "/fr/guides/x"}, b""), "/fr/guides/x": (200, HTML, titled("Autre", lang="fr"))}))
         self.assert_checked_clean(locale_run(lambda origin: {"/guides/x": (307, {"Location": "/en/guides/x"}, b"")}))
 
+    def test_a_landing_that_differs_only_in_case_is_another_page(self):
+        self.assert_checked_clean(locale_run(lambda origin: {"/guides/x": (307, {"Location": "/de/guides/X"}, b""), "/de/guides/X": (200, HTML, titled("Other"))}))
+
+    def test_a_language_page_with_a_trailing_slash_is_probed_without_it_then_with_it(self):
+        for faulty, twins in (("/guides/x", ("/guides/x",)), ("/guides/x/", ("/guides/x/",))):
+            report = locale_run(lambda origin: {
+                "/de/guides/x/": (200, HTML, locale_page(origin, "/guides/x/")),
+                faulty: (307, {"Location": "/de/guides/x/"}, b""),
+            }, start="/de/guides/x/")
+            self.assertEqual(report["_locale"], [("High", "locale-unprefixed-temporary-redirect", faulty)])
+
     def test_a_trailing_slash_on_the_language_page_does_not_hide_the_fault(self):
         report = locale_run(lambda origin: {
             "/guides/x": (307, {"Location": "/de/guides/x/"}, b""),
@@ -229,6 +242,24 @@ class LocaleTwinTests(unittest.TestCase):
             report = run(link)
             self.assertNotIn("hreflang-header-conflict", [item["code"] for item in report["findings"]], link("o"))
             self.assert_checked_clean(report)
+
+    def test_an_ipv6_or_unparseable_host_in_a_declaration_does_not_stop_the_audit(self):
+        for target in ("https://[2001:db8::1]/de/guides/x", "https://[bad/de/guides/x"):
+            report = locale_run(lambda origin: {
+                "/de/guides/x": (200, {**HTML, "Link": f'<{target}>; rel=alternate; hreflang=de'}, locale_page(origin, "/guides/x")),
+                "/guides/x": (308, {"Location": "/de/guides/x"}, b""),
+            })
+            self.assertEqual(report["_locale"], [], target)
+
+    def test_a_page_with_a_base_element_is_not_judged_for_conflicts(self):
+        def answer(origin):
+            body = locale_page(origin, "/guides/x").replace(b"<title>", b'<base href="/global/"><title>').replace(f'href="{origin}/en/guides/x"'.encode(), b'href="en/guides/x"')
+            return {"/de/guides/x": (200, {**HTML, "Link": f'<{origin}/global/en/guides/x>; rel="alternate"; hreflang="en"'}, body)}
+        self.assertNotIn("hreflang-header-conflict", [item["code"] for item in locale_run(answer)["findings"]])
+
+    def test_an_escaped_quote_does_not_hide_a_header_declaration(self):
+        entries = AUDIT.link_entries('</a.css>; rel=preload; title="A 5\\" print", </x>; rel=alternate; hreflang=x-default')
+        self.assertEqual([(href, params.get("hreflang")) for href, params in entries], [("/a.css", None), ("/x", "x-default")])
 
     def test_a_quoted_comma_does_not_hide_a_header_declaration(self):
         entries = AUDIT.link_entries('</a>; title="x, y"; rel="alternate"; hreflang="x-default", </b>; rel=alternate; hreflang=de')

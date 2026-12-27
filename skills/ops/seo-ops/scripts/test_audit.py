@@ -352,8 +352,11 @@ class LocaleTwinTests(unittest.TestCase):
         report = locale_run(lambda origin: {"/guides/x": (308, {"Location": "/de/guides/x"}, b"")}, locale_twin_cap=0)
         self.assertEqual(report["locale_twins"], [])
         self.assertEqual(report["coverage"]["locale_twin_cap"], 0)
-        self.assertGreater(report["coverage"]["locale_twins_skipped"], 0)
+        self.assertEqual(report["coverage"]["locale_twins_skipped"], 0)
         self.assertNotIn("/guides/x", report["_requests"])
+        text = AUDIT.markdown(report)
+        self.assertIn("switched off with `--locale-twin-cap 0`", text)
+        self.assertNotIn("beyond the cap", text)
 
     def test_locale_twin_cap_parses_from_the_command_line(self):
         parsed = AUDIT.parser().parse_args(["https://example.com", "--locale-twin-cap", "12"])

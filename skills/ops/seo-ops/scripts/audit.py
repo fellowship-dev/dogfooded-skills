@@ -521,7 +521,7 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
         if candidate and candidate[0] not in locale_twins:
             if len(locale_twins) < locale_twin_cap:
                 locale_twins[candidate[0]] = candidate[1]
-            else:
+            elif locale_twin_cap:  # a cap of 0 switches the check off; nothing is a gap then
                 locale_twins_skipped += 1
         canonical_links = link_values(parser, "canonical") if parser else []
         canonical = urljoin(response.final_url, canonical_links[0]["href"]) if len(canonical_links) == 1 and canonical_links[0].get("href") else None
@@ -676,7 +676,9 @@ def markdown(report: dict[str, object]) -> str:
             "",
         ])
     coverage = report.get("coverage", {})
-    if coverage.get("locale_twins_skipped") or coverage.get("locale_twins_unverified"):
+    if coverage.get("locale_twin_cap") == 0:
+        lines.extend(["## Not checked", "", "- Language-less addresses: switched off with `--locale-twin-cap 0`.", ""])
+    elif coverage.get("locale_twins_skipped") or coverage.get("locale_twins_unverified"):
         lines.extend(["## Not checked", "", f"- Language-less addresses: {coverage.get('locale_twins_skipped', 0)} beyond the cap of {coverage.get('locale_twin_cap')}, {coverage.get('locale_twins_unverified', 0)} not answered in time.", ""])
     lines.extend(["## Limitations", ""])
     lines.extend(f"- {item}" for item in report["limitations"])

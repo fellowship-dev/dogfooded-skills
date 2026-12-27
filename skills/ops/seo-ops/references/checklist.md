@@ -43,13 +43,14 @@ Use this control catalog after the deterministic audit. For each applicable row 
 ## 5. Multilingual and regional pages
 
 - [ ] Locale URLs are stable and crawlable without cookies, IP detection, or `Accept-Language` dependence.
+- [ ] An address without its language prefix (`/guides/x` beside `/de/guides/x`, and the root) is absent or redirects with 301/308 on every hop, unless the page declares it as an alternate (an unprefixed default language, or an `x-default` that selects a language). A 302/303/307 is a weak canonical signal and can leave the language-less address indexed in place of the language page. `audit.py` judges this for sampled pages whose first path segment matches `<html lang>`: `locale-unprefixed-temporary-redirect` when a chain with a temporary hop ends with 200 on that page or a declared alternate (High with hreflang, Medium without), `locale-unprefixed-duplicate` (Medium, confirm by reading) when a direct, indexable 200 has the same title, H1 and description and no canonical elsewhere. It reads alternates from HTML and `Link` headers, not the sitemap; check other shapes by hand.
 - [ ] `<html lang>` uses a valid language tag.
 - [ ] Every locale self-canonicalizes unless a documented exception applies.
 - [ ] Every hreflang cluster self-references and is reciprocal.
 - [ ] Language codes use ISO 639-1; optional regions use ISO 3166-1 Alpha 2.
 - [ ] `x-default` points to the intended fallback.
 - [ ] Hreflang targets return 200, are indexable, and match their canonical URLs.
-- [ ] HTML, HTTP-header, and sitemap hreflang methods do not conflict.
+- [ ] HTML, HTTP-header, and sitemap hreflang methods do not conflict. `audit.py` reports `hreflang-header-conflict` when HTML and the `Link` header disagree on a value (next-intl's default header names the language-less address as `x-default`).
 - [ ] Representative header, main content, form, validation, and footer copy is visibly translated.
 - [ ] Internal links remain in the intended locale and canonical origin.
 

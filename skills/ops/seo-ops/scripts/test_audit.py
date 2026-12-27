@@ -154,8 +154,16 @@ class LocaleTwinTests(unittest.TestCase):
             self.assertIn("/guides/x", report["_requests"])
 
     def test_the_language_page_served_again_without_its_language_is_high(self):
-        self.assertEqual(locale_run(lambda origin: {"/guides/x": (200, HTML, titled("Guide", origin + "/guides/x"))})["_locale"], DUPLICATE)
-        self.assertEqual(locale_run(lambda origin: {"/guides/x": (200, HTML, titled("Guide"))})["_locale"], DUPLICATE)
+        def copy(origin, canonical):
+            own = locale_page(origin, "/guides/x")
+            start, end = own.index(b'<link rel="canonical"'), own.index(b'<link rel="alternate"')
+            return own[:start] + canonical.encode() + own[end:]
+        self.assertEqual(locale_run(lambda origin: {"/guides/x": (200, HTML, copy(origin, f'<link rel="canonical" href="{origin}/guides/x">'))})["_locale"], DUPLICATE)
+        self.assertEqual(locale_run(lambda origin: {"/guides/x": (200, HTML, copy(origin, ""))})["_locale"], DUPLICATE)
+        self.assert_checked_clean(locale_run(lambda origin: {"/guides/x": (200, HTML, copy(origin, f'<link rel="canonical" href="{origin}/de/guides/x">'))}))
+
+    def test_a_shared_title_alone_is_not_a_copy(self):
+        self.assert_checked_clean(locale_run(lambda origin: {"/guides/x": (200, HTML, titled("Guide", origin + "/guides/x"))}))
 
     def test_a_copy_that_names_the_language_page_as_canonical_passes(self):
         self.assert_checked_clean(locale_run(lambda origin: {"/guides/x": (200, HTML, titled("Guide", origin + "/de/guides/x"))}))
@@ -181,12 +189,50 @@ class LocaleTwinTests(unittest.TestCase):
         }, start="/pt-BR/guides/x")
         self.assertEqual(report["_locale"], TEMPORARY)
 
-    def test_no_hreflang_in_the_html_does_not_hide_the_fault(self):
+    def test_without_any_hreflang_the_redirect_is_medium(self):
         report = locale_run(lambda origin: {
             "/de/guides/x": (200, HTML, titled("Guide", origin + "/de/guides/x")),
             "/guides/x": (307, {"Location": "/de/guides/x"}, b""),
         })
+        self.assertEqual(report["_locale"], [("Medium", "locale-unprefixed-temporary-redirect", "/guides/x")])
+
+    def test_hreflang_only_in_the_link_header_keeps_it_high(self):
+        def answer(origin):
+            link = f'<{origin}/de/guides/x>; rel="alternate"; hreflang="de", <{origin}/en/guides/x>; rel="alternate"; hreflang="en"'
+            return {"/de/guides/x": (200, {**HTML, "Link": link}, titled("Guide", origin + "/de/guides/x")), "/guides/x": (307, {"Location": "/de/guides/x"}, b"")}
+        self.assertEqual(locale_run(answer)["_locale"], TEMPORARY)
+
+    def test_a_redirect_that_ends_elsewhere_or_on_an_error_is_not_judged(self):
+        self.assert_checked_clean(locale_run(lambda origin: {"/guides/x": (307, {"Location": "/app/guides/x"}, b""), "/app/guides/x": (200, HTML, titled("App"))}))
+        self.assert_checked_clean(locale_run(lambda origin: {"/guides/x": (307, {"Location": "/fr/guides/x"}, b""), "/fr/guides/x": (200, HTML, titled("Autre", lang="fr"))}))
+        self.assert_checked_clean(locale_run(lambda origin: {"/guides/x": (307, {"Location": "/en/guides/x"}, b"")}))
+
+    def test_a_trailing_slash_on_the_language_page_does_not_hide_the_fault(self):
+        report = locale_run(lambda origin: {
+            "/guides/x": (307, {"Location": "/de/guides/x/"}, b""),
+            "/de/guides/x/": (200, HTML, locale_page(origin, "/guides/x")),
+        })
         self.assertEqual(report["_locale"], TEMPORARY)
+
+    def test_link_header_oddities_neither_crash_nor_invent_a_conflict(self):
+        def run(link):
+            return locale_run(lambda origin: {"/de/guides/x": (200, {**HTML, "Link": link(origin)}, locale_page(origin, "/guides/x", x_default=origin + "/de/guides/x")),
+                                              "/guides/x": (308, {"Location": "/de/guides/x"}, b"")})
+        odd = (
+            lambda origin: '<https://example.com:bad/path>; rel=alternate; hreflang=de',
+            lambda origin: f'<{origin}/other>; rel="alternate"; hreflang="de"; anchor="{origin}/somewhere-else"',
+            lambda origin: f'<{origin}/a>; rel="alternate"; hreflang="de", <{origin}/b>; rel="alternate"; hreflang="de"',
+            lambda origin: f'<{origin}/DE/guides/x/>; rel="alternate"; hreflang="de"',
+            lambda origin: f'<{origin}/style.css>; rel="preload"; title="a, b", <{origin}/de/guides/x>; rel="alternate"; hreflang="x-default"',
+        )
+        for link in odd:
+            report = run(link)
+            self.assertNotIn("hreflang-header-conflict", [item["code"] for item in report["findings"]], link("o"))
+            self.assert_checked_clean(report)
+
+    def test_a_quoted_comma_does_not_hide_a_header_declaration(self):
+        entries = AUDIT.link_entries('</a>; title="x, y"; rel="alternate"; hreflang="x-default", </b>; rel=alternate; hreflang=de')
+        self.assertEqual([(href, params["hreflang"]) for href, params in entries], [("/a", "x-default"), ("/b", "de")])
 
     def test_an_address_the_page_declares_as_an_alternate_is_a_page_not_a_twin(self):
         declared = (
@@ -243,8 +289,9 @@ class LocaleTwinTests(unittest.TestCase):
             pages["/de"] = (200, HTML, titled("Home", origin + "/de").replace(b"<h1>x</h1>", links.encode()))
             return pages
         report = locale_run(many, start="/de", max_pages=13)
-        self.assertEqual(len(report["locale_twins"]), AUDIT.LOCALE_TWIN_CAP)
-        self.assertEqual(report["coverage"]["locale_twins_skipped"], 13 - AUDIT.LOCALE_TWIN_CAP)
+        self.assertEqual(len(report["locale_twins"]), 10)
+        self.assertEqual(report["coverage"]["locale_twins_skipped"], 3)
+        self.assertIn("3 beyond the cap of 10", AUDIT.markdown(report))
 
     def test_a_slow_twin_is_unverified_and_takes_nothing_from_robots_and_sitemap(self):
         site = locale_site(lambda origin: {"/guides/x": (307, {"Location": "/de/guides/x"}, b"")})

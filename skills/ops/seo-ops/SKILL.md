@@ -111,7 +111,7 @@ curl --version
    | All point to one HTTPS origin and equivalent locale paths | Pass | Record evidence |
    | Alternate host serves 200 while canonical host also serves 200 | Critical | Add one-hop permanent host redirect |
    | Canonical conflicts with hreflang or sitemap | High | Fix the generating source, then re-audit every locale |
-   | Address without its language prefix answers 302/303/307 to a language page, or 200 with the same page and no canonical elsewhere, and is not a declared alternate | High | Redirect it permanently in the routing layer and add a build test that refuses anything else |
+   | Address without its language prefix, not declared as an alternate, reaches the language page through a 302/303/307, or serves the same title, H1 and description with no canonical elsewhere | High (Medium for a redirect on a site without hreflang) | Redirect it permanently in the routing layer and add a build test that refuses anything else |
    | Only cosmetic trailing-slash variation with one-hop redirect | Low | Standardize when convenient |
    | No explicit canonical but every other signal agrees | Medium | Add self-referencing canonical; do not claim duplicate content without evidence |
 

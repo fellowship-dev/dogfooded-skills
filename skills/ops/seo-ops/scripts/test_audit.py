@@ -257,6 +257,18 @@ class LocaleTwinTests(unittest.TestCase):
             return {"/de/guides/x": (200, {**HTML, "Link": f'<{origin}/global/en/guides/x>; rel="alternate"; hreflang="en"'}, body)}
         self.assertNotIn("hreflang-header-conflict", [item["code"] for item in locale_run(answer)["findings"]])
 
+    def test_spellings_of_one_address_are_one_address(self):
+        same = ("https://example.com/de/x", "https://example.com:443/de/x", "HTTPS://Example.com/de/x/", "https://example.com/de/x#top")
+        self.assertEqual(len({AUDIT.loose(url) for url in same}), 1)
+        self.assertNotEqual(AUDIT.loose("https://example.com:8443/de/x"), AUDIT.loose(same[0]))
+        self.assertNotEqual(AUDIT.loose("https://example.com/de/X"), AUDIT.loose(same[0]))
+        self.assertEqual(AUDIT.loose("https://example.com/de/X", True), AUDIT.loose(same[0], True))
+        self.assertNotEqual(AUDIT.loose("https://[2001:db8::1]/de/x"), AUDIT.loose("https://[2001:db8::2]/de/x"))
+        response = SimpleNamespace(final_url="https://example.com/de/x", body=b"", headers={"link": '<https://example.com:443/de/x>; rel=alternate; hreflang=de'})
+        parser = AUDIT.PageParser()
+        parser.feed('<html lang="de"><head><link rel="alternate" hreflang="de" href="https://example.com/de/x"></head></html>')
+        self.assertEqual(AUDIT.hreflang_conflicts(response, parser), {})
+
     def test_an_escaped_quote_does_not_hide_a_header_declaration(self):
         entries = AUDIT.link_entries('</a.css>; rel=preload; title="A 5\\" print", </x>; rel=alternate; hreflang=x-default')
         self.assertEqual([(href, params.get("hreflang")) for href, params in entries], [("/a.css", None), ("/x", "x-default")])

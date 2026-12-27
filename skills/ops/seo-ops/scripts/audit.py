@@ -301,8 +301,15 @@ def loose(url: str, fold_case: bool = False) -> str:
     `fold_case` also ignores path case: used where a difference would raise a finding, not where sameness would.
     """
     parsed = urlparse(url)
+    scheme, host = parsed.scheme.lower(), (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port, host = None, parsed.netloc.lower()
+    if port and (scheme, port) not in {("https", 443), ("http", 80)}:
+        host = f"{host}:{port}"
     path = parsed.path.rstrip("/") or "/"
-    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path.lower() if fold_case else path}?{parsed.query}"
+    return f"{scheme}://{host}{path.lower() if fold_case else path}?{parsed.query}"
 
 
 def link_entries(value: str) -> list[tuple[str, dict[str, str]]]:

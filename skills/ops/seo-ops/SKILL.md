@@ -77,6 +77,8 @@ curl --version
      --format json > /tmp/seo-audit.json
    ```
 
+   For Booster Pack multilingual sites, pass every configured prefix, for example `--root-locale de --root-locale en`. This checks the canonical origin's `/` before sampling even with `--locale-twin-cap 0`. Without flags the check runs on discovery of two same-origin language prefixes from page language and hreflang. See [the checklist](references/checklist.md) for coverage limits.
+
    The script checks status/redirect chains, duplicate hosts, canonicals, robots, sitemap discovery, indexability, metadata, headings, hreflang, static JSON-LD, images, and sampled internal links. It does not pretend to measure rankings, field Core Web Vitals, or rendered JavaScript.
 
 3. **Complete the manual control set**
@@ -111,7 +113,8 @@ curl --version
    | All point to one HTTPS origin and equivalent locale paths | Pass | Record evidence |
    | Alternate host serves 200 while canonical host also serves 200 | Critical | Add one-hop permanent host redirect |
    | Canonical conflicts with hreflang or sitemap | High | Fix the generating source, then re-audit every locale |
-   | Address without its language prefix, not declared as an alternate, reaches the language page through a 302/303/307 | High (Medium on a site without hreflang; a likely copy served directly is Medium) | Redirect it permanently in the routing layer and add a build test that refuses anything else |
+   | Canonical `/` redirects directly to a same-origin locale home (including 301/308) | High under the Booster Pack root policy | Serve a stable 200 with crawlable locale links. Compare first responses before inferring language negotiation |
+   | Non-root address without its language prefix, not declared as an alternate, reaches the language page through a 302/303/307 | High (Medium on a site without hreflang; a likely copy served directly is Medium) | Redirect it permanently in the routing layer and add a build test that refuses anything else |
    | Only cosmetic trailing-slash variation with one-hop redirect | Low | Standardize when convenient |
    | No explicit canonical but every other signal agrees | Medium | Add self-referencing canonical; do not claim duplicate content without evidence |
 

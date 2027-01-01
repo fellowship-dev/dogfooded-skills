@@ -20,9 +20,10 @@ SPEC.loader.exec_module(AUDIT)
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        status, headers, body = self.server.responses.get(  # type: ignore[attr-defined]
+        answer = self.server.responses.get(  # type: ignore[attr-defined]
             self.path, (404, {"Content-Type": "text/plain"}, b"not found")
         )
+        status, headers, body = answer(self.headers.get("Accept-Language")) if callable(answer) else answer
         self.server.requests.append(self.path)
         time.sleep(self.server.delays.get(self.path, 0))
         self.send_response(status)
@@ -119,6 +120,56 @@ TEMPORARY = [("High", "locale-unprefixed-temporary-redirect", "/guides/x")]
 DUPLICATE = [("Medium", "locale-unprefixed-duplicate", "/guides/x")]
 
 
+class LocaleRootTests(unittest.TestCase):
+    def test_negotiated_permanent_home_blocks_even_when_twins_are_disabled(self):
+        def routes(origin):
+            return {
+                "/de": (200, HTML, locale_page(origin, "", x_default="/de")),
+                "/en": (200, HTML, locale_page(origin, "", lang="en")),
+                "/": lambda language: (308, {"Location": "/en" if language == "en" else "/de"}, b""),
+            }
+        for cap in (40, 0):
+            report = locale_run(routes, start="/de", locale_twin_cap=cap)
+            self.assertEqual(report["_locale"], [("High", "locale-root-redirect", "/")])
+            root = report["locale_root"]
+            self.assertTrue(root["varies"])
+            self.assertEqual([(r["accept_language"], r["status"], r["location"]) for r in root["probes"]],
+                             [(None, 308, "/de"), ("de", 308, "/de"), ("en", 308, "/en")])
+            self.assertNotIn("/en", report["_requests"])
+            self.assertIn("Accept-Language", AUDIT.markdown(report))
+
+    def test_declared_selector_cannot_excuse_a_redirect(self):
+        report = locale_run(lambda origin: {
+            "/de": (200, HTML, locale_page(origin, "", x_default="/")),
+            "/": (308, {"Location": "/de"}, b""),
+        }, start="/de")
+        self.assertEqual(report["_locale"], [("High", "locale-root-redirect", "/")])
+
+    def test_fixed_locale_redirect_even_from_a_deep_seed(self):
+        for status in (301, 302, 303, 307, 308):
+            report = locale_run(lambda origin: {"/": (status, {"Location": origin + "/en/"}, b"")},
+                                locale_twin_cap=0)
+            self.assertEqual(report["_locale"], [("High", "locale-root-redirect", "/")])
+            self.assertFalse(report["locale_root"]["varies"])
+
+    def test_explicit_locales_need_no_sample_evidence(self):
+        report = locale_run(lambda origin: {
+            "/landing": (200, HTML, titled("Welcome")),
+            "/": lambda language: (302, {"Location": "/fr"}, b"") if language == "fr" else (200, HTML, b""),
+        }, start="/landing", root_locale=["fr", "es"], locale_twin_cap=0)
+        self.assertEqual(report["_locale"], [("High", "locale-root-redirect", "/")])
+        self.assertTrue(report["locale_root"]["varies"])
+
+    def test_content_host_protocol_and_unrelated_moves_are_left_alone(self):
+        for target in (None, "https://example.org/de", "https://example.org/", "/new", "/de/archive"):
+            report = locale_run(lambda origin: {
+                "/": (308, {"Location": target}, b"") if target else (200, HTML, b"Choose"),
+                "/guides/x": (308, {"Location": "/de/guides/x"}, b""),
+            })
+            self.assertEqual(report["_locale"], [])
+            self.assertEqual(len(report["locale_root"]["probes"]), 3)
+
+
 class LocaleTwinTests(unittest.TestCase):
     def assert_checked_clean(self, report, twins=("/guides/x",)):
         self.assertEqual(report["_locale"], [])
@@ -182,7 +233,7 @@ class LocaleTwinTests(unittest.TestCase):
             "/de": (200, HTML, locale_page(origin, "")),
             "/": (307, {"Location": f"{origin}/de"}, b""),
         }, start="/de")
-        self.assertEqual(report["_locale"], [("High", "locale-unprefixed-temporary-redirect", "/")])
+        self.assertEqual(report["_locale"], [("High", "locale-root-redirect", "/")])
 
     def test_a_region_code_counts_as_a_language(self):
         report = locale_run(lambda origin: {
@@ -348,7 +399,7 @@ class LocaleTwinTests(unittest.TestCase):
         self.assertEqual(report["coverage"]["locale_twin_cap"], 12)
         self.assertEqual(report["coverage"]["locale_twins_skipped"], 1)
 
-    def test_a_cap_of_zero_makes_no_extra_request(self):
+    def test_a_cap_of_zero_skips_sampled_twins(self):
         report = locale_run(lambda origin: {"/guides/x": (308, {"Location": "/de/guides/x"}, b"")}, locale_twin_cap=0)
         self.assertEqual(report["locale_twins"], [])
         self.assertEqual(report["coverage"]["locale_twin_cap"], 0)

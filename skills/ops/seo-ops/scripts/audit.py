@@ -128,14 +128,15 @@ def normalized(url: str) -> str:
     return urlunparse((scheme, netloc, path, "", parsed.query, ""))
 
 
-def fetch(url: str, timeout: float) -> Response:
+def fetch(url: str, timeout: float, *, follow: bool = True, language: str | None = None) -> Response:
     header_fd, header_path = tempfile.mkstemp(prefix="seo-ops-headers-")
     body_fd, body_path = tempfile.mkstemp(prefix="seo-ops-body-")
     os.close(header_fd)
     os.close(body_fd)
     try:
         command = [
-            "curl", "-sS", "-L", "--compressed", "--max-redirs", "10", "--max-time", str(timeout),
+            "curl", "-q", "-sS", *(["-L"] if follow else []),
+            *(["--header", f"Accept-Language: {language}"] if language else []), "--compressed", "--max-redirs", "10", "--max-time", str(timeout),
             "--user-agent", USER_AGENT,
             "--header", "Accept: text/html,application/xml;q=0.9,*/*;q=0.8",
             "--dump-header", header_path,
@@ -484,6 +485,65 @@ def blocks_wildcard_crawling(text: str) -> bool:
                and ("allow", "/") not in rules for agents, rules in groups)
 
 
+def locale_prefixes(response: Response, parser: PageParser, origin: str) -> set[str]:
+    """Only infer routing from language-matched paths on the audited origin."""
+    links = header_alternates(response, response.final_url) | html_alternates(parser, response.final_url)
+    prefixes = set()
+    for lang, url in [*links.items(), (parser.lang or "", response.final_url)]:
+        parsed = urlparse(normalized(url))
+        match = LOCALE_SEGMENT.match(parsed.path)
+        if match and f"{parsed.scheme}://{parsed.netloc}" == origin:
+            prefix = match.group(1).lower()
+            if prefix.split("-")[0] == lang.lower().split("-")[0]:
+                prefixes.add(prefix)
+    return prefixes
+
+
+def audit_locale_root(origin: str, locales: set[str], timeout: float, deadline: float,
+                      findings: list[Finding]) -> dict[str, object]:
+    """Probe the first response even when the home page isn't a sampled twin."""
+    root = origin + "/"
+    probes = []
+    locale_paths = {"/" + code for code in locales}
+    redirects = []
+    outcomes = set()
+    # Bound requests even if the page declares hundreds of alternates.
+    languages = sorted(locales)[:8]
+    for language in [None, *languages]:
+        remaining = deadline - time.monotonic()
+        response = (fetch(root, min(timeout, remaining), follow=False, language=language)
+                    if remaining > 0 else Response(root, root, 0, {}, b"", [], "collection deadline reached"))
+        hop = response.redirects[0] if response.redirects else {}
+        try:
+            target = normalized(hop["to"]) if hop else None
+        except ValueError:
+            target = None
+            response.error = "Invalid redirect target"
+        probes.append({"accept_language": language, "status": response.status or None,
+                       "location": hop.get("location"), "target": target, "error": response.error})
+        if response.status and not response.error:
+            outcomes.add((response.status, target))
+        if response.status in {301, 302, 303, 307, 308} and target:
+            parsed = urlparse(target)
+            if (f"{parsed.scheme}://{parsed.netloc}" == origin
+                    and parsed.path.rstrip("/").lower() in locale_paths):
+                redirects.append(target)
+    varies = len(outcomes) > 1
+    result = {"url": root, "probes": probes, "varies": varies, "locale_redirect": bool(redirects),
+              "languages_skipped": len(locales) - len(languages)}
+    if redirects:
+        observation = ("First responses differed across Accept-Language probes" if varies else
+                       "No variation observed across answered Accept-Language probes")
+        add(findings, "High", "locale-root-redirect", root,
+            f"Canonical root redirects to a locale home. {observation}. "
+            "Serve a stable 200 home or language selector at / with links to the locale pages.",
+            json.dumps(result))
+    if any(not probe["status"] or probe["error"] for probe in probes) or result["languages_skipped"]:
+        add(findings, "Medium", "locale-root-incomplete", root,
+            "Some canonical root language probes were not verified", json.dumps(result))
+    return result
+
+
 def audit_site(args: argparse.Namespace) -> dict[str, object]:
     root = normalized(args.url)
     origin_parsed = urlparse(root)
@@ -498,6 +558,8 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
     locale_twins: dict[str, dict[str, object]] = {}
     locale_twins_skipped = 0
     deadline = time.monotonic() + getattr(args, "deadline", 300.0)
+    locales = {code.lower() for code in getattr(args, "root_locale", [])}
+    locale_root = audit_locale_root(origin, locales, args.timeout, deadline, findings) if locales else None
     locale_twin_cap = getattr(args, "locale_twin_cap", LOCALE_TWIN_CAP)
 
     def bounded_fetch(url: str) -> Response:
@@ -512,12 +574,18 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
         parser = parse_html(response)
         internal = audit_page(response, parser, findings)
         try:
+            if locale_root is None and parser and response.status == 200 and target not in declared_legacy:
+                locales.update(locale_prefixes(response, parser, origin))
+                if len(locales) >= 2:
+                    locale_root = audit_locale_root(origin, locales, args.timeout, deadline, findings)
             conflicts = hreflang_conflicts(response, parser) if parser and response.status == 200 else {}
             candidate = unprefixed_twin(response, parser) if response.status == 200 else None
         except ValueError:  # an address this script cannot parse is not evidence of anything
             conflicts, candidate = {}, None
         if conflicts:
             add(findings, "High", "hreflang-header-conflict", response.final_url, "HTML and the HTTP Link header send the same hreflang value to different addresses", json.dumps(conflicts))
+        if locale_root and locale_root["locale_redirect"] and candidate and candidate[0] == origin + "/":
+            candidate = None  # The root has its own redirect policy and remediation.
         if candidate and candidate[0] not in locale_twins:
             if len(locale_twins) < locale_twin_cap:
                 locale_twins[candidate[0]] = candidate[1]
@@ -601,6 +669,8 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
     # Last, so a slow twin cannot take the deadline from robots, sitemaps and host comparison.
     locale_twin_results: list[dict[str, object]] = []
     for twin, prefixed in locale_twins.items():
+        if locale_root and locale_root["locale_redirect"] and twin == origin + "/":
+            continue
         response = bounded_fetch(twin)
         if response.status in {404, 410} and prefixed["slashed"]:
             twin, response = prefixed["slashed"], bounded_fetch(prefixed["slashed"])
@@ -636,6 +706,7 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
         "robots": {"url": robots_url, "status": robots.status},
         "sitemaps": sitemap_results,
         "compare_origins": compare_results,
+        "locale_root": locale_root,
         "locale_twins": locale_twin_results,
         "findings": [asdict(item) for item in findings],
         "counts": {severity: sum(1 for item in findings if item.severity == severity) for severity in severity_order},
@@ -643,7 +714,7 @@ def audit_site(args: argparse.Namespace) -> dict[str, object]:
             "Static HTTP/HTML evidence only; use a real browser for rendered DOM and interactive checks.",
             "Search Console, rankings, backlinks, field Core Web Vitals, and content quality are not measured.",
             "The crawl is a bounded sample, not a complete site inventory.",
-            "Language-less addresses are judged only against the sampled language page and its HTML or Link-header alternates; sitemap hreflang is not read.",
+            "Sampled language-less twins are judged only against the sampled language page and its HTML or Link-header alternates; sitemap hreflang is not read.",
         ],
     }
 
@@ -675,9 +746,11 @@ def markdown(report: dict[str, object]) -> str:
             f"- Evidence: `{item['evidence']}`",
             "",
         ])
+    if not report.get("locale_root"):
+        lines.extend(["## Locale root", "", "Not checked. Supply --root-locale for each language on multilingual sites.", ""])
     coverage = report.get("coverage", {})
     if coverage.get("locale_twin_cap") == 0:
-        lines.extend(["## Not checked", "", "- Language-less addresses: switched off with `--locale-twin-cap 0`.", ""])
+        lines.extend(["## Not checked", "", "- Sampled language-less twins: switched off with `--locale-twin-cap 0`.", ""])
     elif coverage.get("locale_twins_skipped") or coverage.get("locale_twins_unverified"):
         lines.extend(["## Not checked", "", f"- Language-less addresses: {coverage.get('locale_twins_skipped', 0)} beyond the cap of {coverage.get('locale_twin_cap')}, {coverage.get('locale_twins_unverified', 0)} not answered in time.", ""])
     lines.extend(["## Limitations", ""])
@@ -692,6 +765,8 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--legacy-url", action="append", default=[], help="explicit legacy destination URL to verify; repeatable, does not authorize crawling its origin")
     result.add_argument("--deadline", type=float, default=300.0, help="total collection deadline seconds (default: 300)")
     result.add_argument("--max-pages", type=int, default=10, help="bounded same-origin page sample (default: 10)")
+    result.add_argument("--root-locale", action="append", default=[],
+                        help="locale prefix to check at / independently of discovery (repeat for each locale)")
     result.add_argument("--locale-twin-cap", type=int, default=LOCALE_TWIN_CAP, help="maximum language-less twin addresses to request (default: 10; 0 switches the check off)")
     result.add_argument("--timeout", type=float, default=15.0, help="per-request timeout seconds")
     result.add_argument("--format", choices=["markdown", "json"], default="markdown")
@@ -703,6 +778,9 @@ def main() -> int:
     args = parser().parse_args()
     if args.max_pages < 1 or args.max_pages > 500:
         print("--max-pages must be between 1 and 500", file=sys.stderr)
+        return 2
+    if any(not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?", code) for code in args.root_locale):
+        print("--root-locale requires a locale such as de or pt-BR", file=sys.stderr)
         return 2
     if args.locale_twin_cap < 0:
         print("--locale-twin-cap must be a non-negative integer", file=sys.stderr)
